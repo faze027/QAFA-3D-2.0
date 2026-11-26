@@ -427,7 +427,8 @@ scene.fog = new THREE.Fog(0xDCE6EC, 2300, 5600);
 const camera = new THREE.PerspectiveCamera(38, host.clientWidth / host.clientHeight, 2, 12000);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true; controls.dampingFactor = 0.08;
-controls.maxPolarAngle = Math.PI * 0.48; controls.minDistance = 25; controls.maxDistance = 4200;
+controls.maxPolarAngle = Math.PI * 0.48; controls.minDistance = 40; controls.maxDistance = 2600;
+controls.zoomSpeed = 0.6;   // pinch on touch screens
 controls.screenSpacePanning = false;
 
 const hemi = new THREE.HemisphereLight(0xffffff, 0xd8d0c2, 1.1);
@@ -1269,24 +1270,52 @@ function arrowTex(col) {
   const t = new THREE.CanvasTexture(c); t.wrapS = THREE.RepeatWrapping; return t;
 }
 function buildWind() {
-  windGroup.clear(); windTex.length = 0;
-  const w = windNow();
+  windGroup.clear(); windTex.length = 0; windStreaks.length = 0;
+  const w = windNow(), UP = new THREE.Vector3(0, 1, 0);
   [[w.primary, 4, 1], [w.secondary, 2, 0.6]].forEach(([dir, n, strength]) => {
     const from = dir.deg * RAD, fx = Math.sin(from), fz = -Math.cos(from), px = -fz, pz = fx;   // unit vector toward the source, and its perpendicular
+    const col = new THREE.Color(dir.col), rad = (5 * strength + 2) * windScale;
     for (let i = 0; i < n; i++) {
       const off = (i - (n - 1) / 2) * 70, bend = (i % 2 ? 1 : -1) * 45, h = 40 + i * 8;
-      const p0 = new THREE.Vector3(fx * 640 + px * off, h + 40, fz * 640 + pz * off);
-      const p1 = new THREE.Vector3(fx * 470 + px * (off + bend), h + 15, fz * 470 + pz * (off + bend));
-      const p2 = new THREE.Vector3(fx * (R * 1.12) + px * off * 0.6, h, fz * (R * 1.12) + pz * off * 0.6);
-      const curve = new THREE.QuadraticBezierCurve3(p0, p1, p2);
-      const tube = new THREE.TubeGeometry(curve, 48, (5 * strength + 2) * windScale, 8, false);
-      const tx = arrowTex(); tx.repeat.set(2, 1); windTex.push(tx);
-      const mesh = new THREE.Mesh(tube, new THREE.MeshBasicMaterial({ color: dir.col, map: tx, transparent: true, opacity: 0.85, depthWrite: false }));
-      mesh.renderOrder = 25; windGroup.add(mesh);
-      const tan = curve.getTangent(1), head = new THREE.Mesh(new THREE.ConeGeometry((11 * strength + 4) * windScale, (24 * strength + 8) * windScale, 12), new THREE.MeshBasicMaterial({ color: dir.col, transparent: true, opacity: 0.95, depthWrite: false }));
-      head.position.copy(p2).addScaledVector(tan, 8); head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tan); head.renderOrder = 26; windGroup.add(head);
+      const p0 = new THREE.Vector3(fx * 700 + px * off, h + 40, fz * 700 + pz * off);
+      const p1 = new THREE.Vector3(fx * 480 + px * (off + bend), h + 15, fz * 480 + pz * (off + bend));
+      const p2 = new THREE.Vector3(fx * (R * 0.55) + px * off * 0.5, h - 6, fz * (R * 0.55) + pz * off * 0.5);   // flows in over Qafa
+      const curve = new THREE.QuadraticBezierCurve3(p0, p1, p2), len = curve.getLength();
+      const tube = new THREE.TubeGeometry(curve, 96, rad, 10, false);
+      // faint guide so the direction reads even between gusts
+      const guide = new THREE.Mesh(tube, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.1, depthWrite: false }));
+      guide.renderOrder = 24; windGroup.add(guide);
+      // moving gusts: a bright head with a fading tail slides along the path, with its arrowhead riding in front
+      for (let g = 0; g < 2; g++) {
+        const mat = new THREE.ShaderMaterial({
+          uniforms: { uCol: { value: col }, uPhase: { value: 0 }, uLen: { value: Math.min(0.42, 260 / len) }, uFade: { value: 1 } },
+          vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+          fragmentShader: 'uniform vec3 uCol; uniform float uPhase, uLen, uFade; varying vec2 vUv;' +
+            'void main(){ float d = uPhase - vUv.x; if (d < 0.0 || d > uLen) discard; float a = pow(1.0 - d / uLen, 1.6) * uFade * 0.9; gl_FragColor = vec4(uCol, a); }',
+          transparent: true, depthWrite: false,
+        });
+        const streak = new THREE.Mesh(tube, mat); streak.renderOrder = 25; windGroup.add(streak);
+        const head = new THREE.Mesh(new THREE.ConeGeometry(rad * 2.2 + 2, rad * 4.5 + 6, 14), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.95, depthWrite: false }));
+        head.renderOrder = 26; windGroup.add(head);
+        windStreaks.push({ curve, mat, head, phase: (g * 0.5 + i * 0.17 + (strength < 1 ? 0.3 : 0)) % 1, speed: (0.9 + w.speed * 0.25) * 70 / len * (strength < 1 ? 0.8 : 1), up: UP });
+      }
     }
   });
+  stepWind(0);
+}
+const windStreaks = [], _wp = new THREE.Vector3(), _wt = new THREE.Vector3();
+function stepWind(dt) {
+  for (const s of windStreaks) {
+    s.phase = (s.phase + dt * s.speed) % 1;
+    const p = s.phase * 1.15;                                // runs a little past the end so the tail leaves cleanly
+    const fade = Math.min(1, s.phase / 0.08) * Math.min(1, (1.15 - p) / 0.2);
+    s.mat.uniforms.uPhase.value = p; s.mat.uniforms.uFade.value = Math.max(0, fade);
+    const t = Math.min(1, p); s.curve.getPointAt(t, _wp); s.curve.getTangentAt(t, _wt);
+    s.head.position.copy(_wp).addScaledVector(_wt, s.head.geometry.parameters.height * 0.45);
+    s.head.quaternion.setFromUnitVectors(s.up, _wt);
+    s.head.material.opacity = 0.95 * Math.max(0, p <= 1 ? fade : 0);
+    s.head.visible = p <= 1;
+  }
 }
 function updateDiagram() { buildDay(); placeSun(); buildWind(); weatherPanel(); if (typeof scheduleSunHours === 'function') scheduleSunHours(); }
 function weatherPanel() {
@@ -1764,6 +1793,27 @@ vm.addEventListener('click', e => { if (e.target.closest('.vm-i') && e.target.id
 $('anim').addEventListener('click', () => { animOn = !animOn; $('anim').setAttribute('aria-pressed', String(animOn)); });
 $('export-t').addEventListener('click', e => { e.stopPropagation(); const xp = $('xpanel'); xp.hidden = !xp.hidden; vm.hidden = true; $('x-msg').textContent = ''; });
 $('x-go').addEventListener('click', () => { $('x-msg').textContent = T('Rendering…'); setTimeout(exportImage, 30); });
+// smooth wheel / trackpad zoom: small steps, eased, centred on the point under the cursor (that point stays put on screen)
+let zoomGoal = null; const zoomAnchor = new THREE.Vector3(), zA = new THREE.Vector3();
+host.addEventListener('wheel', e => {
+  e.preventDefault(); e.stopPropagation();
+  let dy = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+  if (e.ctrlKey) dy *= 3;                                   // trackpad pinch arrives as small ctrl+wheel steps
+  dy = Math.max(-120, Math.min(120, dy));
+  const cur = zoomGoal ?? camera.position.distanceTo(controls.target);
+  zoomGoal = THREE.MathUtils.clamp(cur * Math.exp(dy * 0.0011), controls.minDistance, controls.maxDistance);
+  const r = host.getBoundingClientRect();
+  if (groundHit(e.clientX - r.left, e.clientY - r.top, zA) && zA.distanceTo(controls.target) < 4000) zoomAnchor.copy(zA); else zoomAnchor.copy(controls.target);
+  flight = null;
+}, { capture: true, passive: false });
+function stepZoom(dt) {
+  if (zoomGoal === null) return;
+  const d = camera.position.distanceTo(controls.target), nd = d + (zoomGoal - d) * Math.min(1, dt * 9);
+  const f = nd / d;
+  camera.position.sub(zoomAnchor).multiplyScalar(f).add(zoomAnchor);
+  controls.target.sub(zoomAnchor).multiplyScalar(f).add(zoomAnchor);
+  if (Math.abs(zoomGoal - nd) < 0.3) zoomGoal = null;
+}
 const clock = new THREE.Clock();
 const compassSvg = $('compass').querySelector('svg');
 function frame() {
@@ -1773,6 +1823,7 @@ function frame() {
     camera.position.lerpVectors(flight.p0, flight.p1, e); controls.target.lerpVectors(flight.t0, flight.t1, e);
     if (flight.t >= 1) flight = null;
   }
+  stepZoom(dt);
   controls.update();
   if (state.playing && !photo) { state.min += dt * 48; if (state.min > set + 25) state.min = rise - 20; applySun(); }
   else { sun.target.position.copy(controls.target); }
@@ -1783,7 +1834,7 @@ function frame() {
   if (noise.visible) noiseU.time.value = animT;
   if (walk.visible) walkTex.forEach(([tx, side]) => { tx.offset.x -= dt * 0.55 * side * motion; });
   if (dist.visible) routeTex.forEach(tx => { tx.offset.x -= dt * 0.45 * motion; });
-  if (windGroup.visible) windTex.forEach(tx => { tx.offset.x -= dt * 0.5 * motion; });
+  if (windGroup.visible) stepWind(dt * motion);
   if (diagram.visible) { const k = 62 + 10 * Math.sin(animT * 2.4); sunGlow.scale.set(k, k, 1); }
   if (traffic.visible) {
     const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1);
